@@ -1,0 +1,3 @@
+# Add this VM's mise-managed tools here when you are ready to configure them.
+[settings]
+experimental = true

@@ -1,0 +1,59 @@
+[tools]
+python = "3.13.11"
+
+[env]
+NIX_CONFIG = "experimental-features = nix-command flakes"
+_.python.venv = { path = ".venv", create = true }
+
+[bootstrap.packages.qemu-system-x86]
+names = { apt = "qemu-system-x86", dnf = "qemu-system-x86-core", pacman = "qemu-desktop" }
+
+[bootstrap.packages.qemu-img]
+names = { apt = "qemu-utils", dnf = "qemu-img", pacman = "qemu-img" }
+
+[bootstrap.packages.openssh-client]
+names = { apt = "openssh-client", dnf = "openssh-clients", pacman = "openssh" }
+
+[bootstrap.packages.nix]
+names = { apt = "nix-bin", dnf = "nix", pacman = "nix" }
+
+[tasks.setup]
+description = "Bootstrap host packages and project tools"
+run = [
+    "mise bootstrap packages apply --yes",
+    "nix flake lock",
+    "mise install",
+    "mise lock",
+    "python scripts/vmctl.py check",
+]
+
+[tasks.vm-list]
+description = "List all VM modules and their state"
+run = "python scripts/vmctl.py list"
+
+[tasks.vm-start]
+description = "Build and start a VM module"
+usage = 'arg "<module>" help="Module name, such as nix_test"'
+run = 'python scripts/vmctl.py start "${usage_module?}"'
+
+[tasks.vm-stop]
+description = "Gracefully stop a VM and keep its data"
+usage = 'arg "<module>" help="Module name, such as nix_test"'
+run = 'python scripts/vmctl.py stop "${usage_module?}"'
+
+[tasks.vm-stop-all]
+description = "Gracefully stop all VMs and keep their data"
+run = "python scripts/vmctl.py stop-all"
+
+[tasks.vm-destroy]
+description = "Delete a VM and its persisted data after confirmation"
+usage = 'arg "<module>" help="Module name, such as nix_test"'
+run = 'python scripts/vmctl.py destroy "${usage_module?}"'
+
+[tasks.vm-destroy-all]
+description = "Delete all VM data after confirmation"
+run = "python scripts/vmctl.py destroy-all"
+
+[tasks.self-destruct]
+description = "Stop VMs and remove project VM data and virtualenv"
+run = "python scripts/vmctl.py self-destruct"
