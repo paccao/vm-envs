@@ -8,40 +8,47 @@ This project lets you spin up persistent virtual machines declaratively and idem
 
 ## Available modules
 
-- **sandbox** (type: `nixos`)
+- **sandbox** (type: `nixos`, backend: `lima`)
   A playground where I try out NixOS. Runs via Lima.
 
-- **win11-base** (type: `windows`)
-  A Windows 11 sandbox for analyzing potentially malicious files. Runs via libvirt/QEMU with strict network isolation.
+- **nix-secure-base** (type: `nixos`, backend: `libvirt`)
+  An isolated NixOS sandbox for running untrusted code. Built with Nix, runs on
+  libvirt with strict zero-trust network isolation.
+
+- **win11-base** (type: `windows`, backend: `libvirt`)
+  A Windows 11 sandbox for analyzing potentially malicious files. Runs on
+  libvirt with strict zero-trust network isolation.
 
 Each module lives in `modules/<name>/` and contains:
 
-- `module.toml` - VM metadata (`name`, `type`, `memory_mib`, `cpus`, `ssh_port`, plus type-specific fields).
+- `module.toml` - VM metadata (`name`, `type`, `backend`, `memory_mib`, `cpus`, `ssh_port`, plus type-specific fields).
 - `nixos.nix` - module-specific NixOS configuration (nixos modules only).
 - `mise.toml` - mise configuration synchronized into the guest on start (nixos modules only).
 - `provision.ps1` - PowerShell provisioning script (windows modules only, run manually).
 - `iso/` - Windows ISO files (windows modules only, gitignored).
 
-## Module types
+## Module types and backends
 
-### `nixos` — Lima + NixOS
+### `type` — guest operating system
 
-The flake reads `module.toml` and exposes a `nixosConfigurations.<name>` system
-plus `<name>-image` and `<name>-template` packages under `packages.x86_64-linux`.
-The image is a NixOS `qemu-efi` qcow2 image, and the template is the per-module
-Lima configuration for QEMU.
+- `nixos` — NixOS guest, image built by the flake
+- `windows` — Windows guest, ISO provided by user
 
-### `windows` — libvirt + QEMU/KVM
+### `backend` — hypervisor / lifecycle manager
 
-Windows modules are managed by libvirt. Each module gets its own isolated
-bridge network (`br-<name>`) with nftables firewall rules that block all
-private network access while allowing internet egress via masquerade NAT.
+- `lima` — Lima + QEMU user-mode networking (default for nixos)
+- `libvirt` — libvirt + QEMU/KVM with dedicated bridge + nftables isolation
 
-Windows module `module.toml` fields:
+### NixOS modules
 
-- `iso_path` - path to the Windows 11 ISO (must exist before `vm-start`)
-- `spice_port` - host port for SPICE graphical console
-- `ip_address` - static IP for the VM on its isolated bridge
+Both `backend = "lima"` and `backend = "libvirt"` NixOS modules get their
+image built by the flake (`<name>-image` package). Lima-backed modules also
+get a `<name>-template` package for the Lima configuration.
+
+### Windows modules
+
+Windows modules require `backend = "libvirt"`. They use `virt-install` to
+create the VM from a user-provided ISO.
 
 ## Host assumptions
 
@@ -86,18 +93,22 @@ Commit both lockfiles.
     mise run vm-ssh <module_name>
     mise run self-destruct
 
-### NixOS modules (Lima)
+### NixOS modules
 
-On first start for a module, `vm-start` builds its NixOS image and Lima
-template, creates the Lima instance, starts it, copies the module's `mise.toml`
-to `~/.config/mise/config.toml` in the guest, and runs `mise install` in the
-guest. Later starts reuse the persistent disk and synchronize the module's
-mise config again.
+**Lima backend** (`sandbox`): On first start, `vm-start` builds its NixOS image
+and Lima template, creates the Lima instance, starts it, copies the module's
+`mise.toml` to `~/.config/mise/config.toml` in the guest, and runs `mise
+install` in the guest. Later starts reuse the persistent disk.
+
+**Libvirt backend** (`nix-secure-base`): On first start, `vm-start` builds its
+NixOS image, imports it as a libvirt disk, creates a domain with UEFI, SPICE
+console, and virtio drivers, then starts the VM. The module's `mise.toml` is
+copied to the guest via SSH after boot.
 
 NixOS and `module.toml` changes are baked into a VM when it is created. Back up
 anything needed, then destroy and recreate the VM to apply them.
 
-### Windows modules (libvirt)
+### Windows modules
 
 On first start, `vm-start` verifies the Windows ISO exists at `iso_path`,
 creates a qcow2 disk, generates a libvirt domain with UEFI, TPM 2.0 (swtpm),
@@ -105,16 +116,17 @@ SPICE console, and virtio drivers, then starts the VM. The module's
 `provision.ps1` is copied to the guest via SSH but not executed — run it
 manually inside the guest.
 
-Connect to the graphical console with:
+Connect to the graphical console of any libvirt-backed module with:
 
     mise run vm-console <module_name>
 
 This opens `virt-viewer` with SPICE tunneled over SSH.
 
-## Network isolation (Windows modules)
+## Network isolation (libvirt-backed modules)
 
-Each Windows module runs on its own libvirt bridge (`br-<name>`) with a
-dedicated subnet. nftables rules provide zero-trust isolation:
+All libvirt-backed modules (`nix-secure-base`, `win11-base`) run on their own
+libvirt bridge (`br-<name>`) with a dedicated subnet. nftables rules provide
+zero-trust isolation:
 
 - **L2**: Bridge forwarding between VM ports is dropped — VMs cannot talk to each other.
 - **L3**: All private networks (RFC1918, loopback, link-local, CGNAT) are blocked.
