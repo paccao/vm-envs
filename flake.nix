@@ -100,7 +100,7 @@
             home: "/home/dev"
             shell: "/bin/bash"
             uid: 1000
-            passwordlessSudo: true
+            passwordlessSudo: false
         '';
     in
     {

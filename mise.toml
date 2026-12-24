@@ -118,6 +118,10 @@ if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/modul
 fi
 
 status_format='{% raw %}{{.Status}}{% endraw %}'
+if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+  echo "Refusing to use unexpected state paths." >&2
+  exit 1
+fi
 instance_dir="$LIMA_HOME/$name"
 
 if [ -e "$instance_dir" ] && [ ! -f "$instance_dir/lima.yaml" ]; then
@@ -261,6 +265,11 @@ if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/modul
   exit 1
 fi
 
+if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+  echo "Refusing to use unexpected state paths." >&2
+  exit 1
+fi
+
 instance_dir="$LIMA_HOME/$name"
 if [ ! -e "$instance_dir" ]; then
   echo "$name: no VM data to delete"
@@ -293,6 +302,11 @@ description = "Delete all VM data after confirmation"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
+
+if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+  echo "Refusing to use unexpected state paths." >&2
+  exit 1
+fi
 
 if [ ! -d "$LIMA_HOME" ]; then
   echo "No VM data to delete."
@@ -347,6 +361,11 @@ if ! read -r answer; then
 fi
 if [ "$answer" != "SELF-DESTRUCT" ]; then
   echo "Confirmation did not match; nothing was removed." >&2
+  exit 1
+fi
+
+if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+  echo "Refusing to use unexpected state paths." >&2
   exit 1
 fi
 

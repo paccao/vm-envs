@@ -19,19 +19,19 @@
       home = "/home/dev";
       createHome = true;
       shell = pkgs.bash;
-      extraGroups = [ "wheel" "users" ];
+      extraGroups = [ "users" ];
     };
   };
-  security.sudo.wheelNeedsPassword = false;
+  security.sudo.wheelNeedsPassword = true;
 
   # Plain mode skips the guest agent, but boot initialization must still run.
   systemd.services.lima-init.wantedBy = [ "multi-user.target" ];
   systemd.services.lima-guestagent.enable = lib.mkForce false;
 
-  # Enable flakes and allow wheel administrators to use the Nix daemon.
+  # Enable Nix flakes inside the guest.
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
-    trusted-users = [ "@wheel" ];
+    trusted-users = [ ];
   };
 
   # Install mise and activate it for interactive bash shells.
@@ -43,14 +43,19 @@
     eval "$(${pkgs.mise}/bin/mise activate bash)"
   '';
 
-  # Permit key-only SSH login and disable root login.
+  # Permit key-only SSH for dev and disable agent and X11 forwarding.
   services.openssh = {
     enable = true;
 
     settings = {
+      AllowUsers = [ "dev" ];
+      PubkeyAuthentication = true;
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
       PermitRootLogin = "no";
+      AllowAgentForwarding = false;
+      X11Forwarding = false;
+      MaxAuthTries = 3;
     };
   };
 

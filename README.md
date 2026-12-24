@@ -102,3 +102,14 @@ host through the user-network gateway (potentially including host loopback
 services). Lima's `networkOpts.hostLoopback: false` is not supported for the
 `qemu` driver, so this setup cannot disable that gateway access. Do not put
 secrets in the guest, and bind or firewall sensitive host services accordingly.
+
+## Guest privileges and SSH keys
+
+The guest dev user does not have passwordless sudo or wheel Nix trust. Lima's
+boot initialization may still add the user to wheel, but sudo requires a
+password and no password is configured. SSH allows only the dev user and
+disables agent and X11 forwarding. Lima's required SSH port forwarding remains
+enabled for guest access.
+
+Private host SSH keys are never copied to the guest. The guest stores the public
+key required for login and its own SSH host key.
