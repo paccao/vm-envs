@@ -1,4 +1,4 @@
-{ modulesPath, pkgs, ... }:
+{ lib, modulesPath, pkgs, ... }:
 
 {
   imports = [
@@ -7,12 +7,27 @@
 
   system.stateVersion = "26.05";
 
-  services.qemuGuest.enable = true;
+  services.lima.enable = true;
 
-  users.users.dev = {
-    isNormalUser = true;
-    home = "/home/dev";
-    createHome = true;
+  users = {
+    mutableUsers = true;
+    users.dev = {
+      uid = 1000;
+      isNormalUser = true;
+      home = "/home/dev";
+      createHome = true;
+      shell = pkgs.bash;
+      extraGroups = [ "wheel" "users" ];
+    };
+  };
+  security.sudo.wheelNeedsPassword = false;
+
+  systemd.services.lima-init.wantedBy = [ "multi-user.target" ];
+  systemd.services.lima-guestagent.enable = lib.mkForce false;
+
+  nix.settings = {
+    experimental-features = [ "nix-command" "flakes" ];
+    trusted-users = [ "@wheel" ];
   };
 
   environment.systemPackages = [
@@ -33,9 +48,9 @@
     };
   };
 
-  services.logind.extraConfig = ''
-    HandlePowerKey=poweroff
-  '';
+  services.logind.settings.Login = {
+    HandlePowerKey = "poweroff";
+  };
 
   networking.firewall.allowedTCPPorts = [ 22 ];
 }
