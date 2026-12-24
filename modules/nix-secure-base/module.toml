@@ -1,0 +1,8 @@
+name = "nix-secure-base"
+type = "nixos"
+backend = "libvirt"
+memory_mib = 4096
+cpus = 2
+ssh_port = 2293
+spice_port = 5902
+ip_address = "10.248.2.10"
