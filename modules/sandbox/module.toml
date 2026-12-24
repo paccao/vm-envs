@@ -1,4 +1,5 @@
 name = "sandbox"
+type = "nixos"
 memory_mib = 4096
 cpus = 2
 ssh_port = 2291
