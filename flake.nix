@@ -1,5 +1,5 @@
 {
-  description = "Declarative NixOS development VMs";
+  description = "Declarative VM environments (NixOS via Lima, Windows via libvirt)";
 
   # Pin NixOS and Lima integration to compatible package sets.
   inputs = {
@@ -36,6 +36,8 @@
         in
         if (meta.name or null) != name then
           throw "modules/${name}/module.toml must set name = \"${name}\""
+        else if (meta.type or "nixos") != "nixos" && (meta.type or "nixos") != "windows" then
+          throw "modules/${name}/module.toml must set type to \"nixos\" or \"windows\""
         else if !(isPositiveInt (meta.cpus or null)) then
           throw "modules/${name}/module.toml must set cpus to a positive integer"
         else if !(isPositiveInt (meta.memory_mib or null)) then
@@ -45,6 +47,10 @@
         else
           meta
       );
+
+      # Only NixOS modules get NixOS configurations and Lima templates.
+      # Windows modules are managed by libvirt/virt-install via mise tasks.
+      nixosModuleNames = lib.filter (name: metadata.${name}.type or "nixos" == "nixos") moduleNames;
 
       # Combine shared, Lima, and module-specific configuration per VM.
       nixosConfigurations = lib.mapAttrs (
@@ -60,7 +66,7 @@
             }
           ];
         }
-      ) metadata;
+      ) (lib.genAttrs nixosModuleNames (name: metadata.${name}));
 
       # Build a QEMU disk image and matching Lima template for each system.
       mkImage = cfg: cfg.config.system.build.images.qemu-efi;
@@ -122,7 +128,7 @@
               value = mkTemplate name cfg;
             }
           ]
-        ) moduleNames
+        ) nixosModuleNames
       );
     };
 }
