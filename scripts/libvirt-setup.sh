@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Setup libvirt networks and nftables firewall rules for Windows modules.
+# Setup libvirt networks and nftables firewall rules for libvirt-backed modules.
 # Idempotent: safe to re-run. Generates per-module bridge + firewall from templates.
 set -euo pipefail
 
@@ -23,16 +23,16 @@ if [ -f "$LIBVIRT_DIR/sysctl.conf" ]; then
   echo "IP forwarding enabled."
 fi
 
-# Find all Windows modules
+# Find all libvirt-backed modules
 shopt -s nullglob
 for module_dir in "$MODULES_DIR"/*/; do
   module_name="$(basename "$module_dir")"
   module_toml="$module_dir/module.toml"
   [ -f "$module_toml" ] || continue
 
-  # Check module type
-  module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
-  [ "$module_type" = "windows" ] || continue
+  # Check backend
+  module_backend="$(grep -E '^backend' "$module_toml" | cut -d'"' -f2)"
+  [ "$module_backend" = "libvirt" ] || continue
 
   echo "Setting up network for module: $module_name"
 

@@ -23,7 +23,7 @@ names = { apt = "openssh-client", dnf = "openssh-clients", pacman = "openssh" }
 [bootstrap.packages.nix]
 names = { apt = "nix-setup-systemd", dnf = "nix", pacman = "nix" }
 
-# Libvirt stack for Windows modules.
+# Libvirt stack for libvirt-backed modules (Windows and isolated NixOS).
 [bootstrap.packages.libvirt-daemon]
 names = { apt = "libvirt-daemon-system", dnf = "libvirt-daemon", pacman = "libvirt" }
 
@@ -82,9 +82,9 @@ else
   echo "Warning: /dev/kvm is not available to this user; QEMU will fall back to TCG (slow)." >&2
 fi
 
-# Set up libvirt networks and firewall for Windows modules
+# Set up libvirt networks and firewall for libvirt-backed modules
 if [ -x scripts/libvirt-setup.sh ]; then
-  echo "Setting up libvirt networks for Windows modules..."
+  echo "Setting up libvirt networks for libvirt-backed modules..."
   scripts/libvirt-setup.sh
 fi
 
@@ -106,14 +106,16 @@ fi
 
 status_format='{% raw %}{{.Status}}{% endraw %}'
 
-printf '%-20s %-10s %s\n' "MODULE" "TYPE" "STATE"
+printf '%-20s %-10s %-10s %s\n' "MODULE" "TYPE" "BACKEND" "STATE"
 for config in "${configs[@]}"; do
   name="$(basename "$(dirname "$config")")"
   module_type="$(grep -E '^type' "$config" | cut -d'"' -f2)"
   [ -z "$module_type" ] && module_type="nixos"
+  module_backend="$(grep -E '^backend' "$config" | cut -d'"' -f2)"
+  [ -z "$module_backend" ] && module_backend="lima"
 
-  case "$module_type" in
-    nixos)
+  case "$module_backend" in
+    lima)
       instance_dir="$LIMA_HOME/$name"
       if [ -f "$instance_dir/lima.yaml" ]; then
         state="$(limactl list "$name" --format "$status_format" 2>/dev/null || echo "unknown")"
@@ -123,7 +125,7 @@ for config in "${configs[@]}"; do
         state="not created"
       fi
       ;;
-    windows)
+    libvirt)
       if virsh dominfo "$name" >/dev/null 2>&1; then
         state="$(virsh domstate "$name" 2>/dev/null || echo "unknown")"
       else
@@ -131,17 +133,17 @@ for config in "${configs[@]}"; do
       fi
       ;;
     *)
-      state="unknown type: $module_type"
+      state="unknown backend: $module_backend"
       ;;
   esac
   state="$(printf '%s' "$state" | tr '[:upper:]' '[:lower:]')"
-  printf '%-20s %-10s %s\n' "$name" "$module_type" "$state"
+  printf '%-20s %-10s %-10s %s\n' "$name" "$module_type" "$module_backend" "$state"
 done
 '''
 
 [tasks.vm-start]
 description = "Build and start a VM module"
-usage = 'arg "<module>" help="Module name, such as sandbox or win11-base"'
+usage = 'arg "<module>" help="Module name, such as sandbox, nix-secure-base, or win11-base"'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -160,9 +162,12 @@ fi
 module_toml="modules/$name/module.toml"
 module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
 [ -z "$module_type" ] && module_type="nixos"
+module_backend="$(grep -E '^backend' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_backend" ] && module_backend="lima"
 
-case "$module_type" in
-  nixos)
+case "$module_backend" in
+  lima)
+    # Lima backend: NixOS image + Lima template
     status_format='{% raw %}{{.Status}}{% endraw %}'
     if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
       echo "Refusing to use unexpected state paths." >&2
@@ -211,21 +216,16 @@ case "$module_type" in
     limactl shell --workdir /home/dev "$name" -- mise install
     echo "$name: ready"
     ;;
-  windows)
-    # Extract Windows module config
+  libvirt)
+    # Libvirt backend: build image (if nixos) or use ISO (if windows), create domain
     memory_mib="$(grep -E '^memory_mib' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
     cpus="$(grep -E '^cpus' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
     ssh_port="$(grep -E '^ssh_port' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
     spice_port="$(grep -E '^spice_port' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
-    iso_path="$(grep -E '^iso_path' "$module_toml" | cut -d'"' -f2)"
     ip_address="$(grep -E '^ip_address' "$module_toml" | cut -d'"' -f2)"
 
-    # Verify ISO exists
-    if [ ! -f "$iso_path" ]; then
-      echo "$name: Windows ISO not found at $iso_path" >&2
-      echo "Download the Windows 11 ISO and place it there, then retry." >&2
-      exit 1
-    fi
+    vm_dir="$LIBVIRT_STATE_DIR/$name"
+    mkdir -p "$vm_dir"
 
     # Check if VM already exists
     if virsh dominfo "$name" >/dev/null 2>&1; then
@@ -237,54 +237,125 @@ case "$module_type" in
         sudo virsh start "$name"
       fi
     else
-      echo "$name: creating Windows VM"
-      vm_dir="$LIBVIRT_STATE_DIR/$name"
-      mkdir -p "$vm_dir"
+      echo "$name: creating VM on libvirt"
 
-      # Generate TPM state directory for swtpm
-      mkdir -p "$vm_dir/tpm"
+      case "$module_type" in
+        nixos)
+          # Build NixOS image and import to libvirt
+          echo "$name: building NixOS image"
+          image_path="$(nix build --no-link --print-out-paths ".#packages.x86_64-linux.${name}-image")"
+          disk_path="$vm_dir/disk.qcow2"
+          if [ ! -f "$disk_path" ]; then
+            echo "$name: importing NixOS image to libvirt disk"
+            cp "$image_path" "$disk_path"
+            chmod u+w "$disk_path"
+          fi
 
-      # Create disk image
-      disk_path="$vm_dir/disk.qcow2"
-      if [ ! -f "$disk_path" ]; then
-        qemu-img create -f qcow2 "$disk_path" 100G
-      fi
+          # Create libvirt domain XML for NixOS
+          cat > "$vm_dir/domain.xml" <<EOF
+<domain type='kvm'>
+  <name>$name</name>
+  <memory unit='MiB'>$memory_mib</memory>
+  <vcpu>$cpus</vcpu>
+  <os>
+    <type arch='x86_64' machine='pc-q35-8.0'>hvm</type>
+    <loader readonly='yes' type='pflash'>/usr/share/edk2/ovmf/OVMF_CODE_4M.fd</loader>
+    <nvram>$vm_dir/nvram.fd</nvram>
+    <boot dev='hd'/>
+  </os>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='$disk_path'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <interface type='bridge'>
+      <source bridge='br-$name'/>
+      <model type='virtio'/>
+      <filterref filter='clean-traffic'/>
+    </interface>
+    <graphics type='spice' port='$spice_port' listen='127.0.0.1'/>
+    <video>
+      <model type='qxl' vram='65536' heads='1' primary='yes'/>
+    </video>
+    <serial type='pty'/>
+    <console type='pty'/>
+  </devices>
+</domain>
+EOF
 
-      # Generate libvirt domain XML and install via virt-install
-      sudo virt-install \\
-        --name "$name" \\
-        --memory "$memory_mib" \\
-        --vcpus "$cpus" \\
-        --disk "path=$disk_path,format=qcow2,bus=virtio" \\
-        --disk "path=$iso_path,device=cdrom,permanent=yes" \\
-        --import \\
-        --os-variant win11 \\
-        --virt-type kvm \\
-        --network "bridge=br-$name,model=virtio" \\
-        --graphics spice,port="$spice_port",listen=127.0.0.1 \\
-        --video qxl \\
-        --uefi \\
-        --tpm model=tpm-tis,version=2.0 \\
-        --noautoconsole \\
-        --noreboot
+          # Define and start the domain
+          sudo virsh define "$vm_dir/domain.xml"
+          sudo virsh start "$name"
+          ;;
+        windows)
+          # Windows: verify ISO, create disk, install via virt-install
+          iso_path="$(grep -E '^iso_path' "$module_toml" | cut -d'"' -f2)"
+          if [ ! -f "$iso_path" ]; then
+            echo "$name: Windows ISO not found at $iso_path" >&2
+            echo "Download the Windows 11 ISO and place it there, then retry." >&2
+            exit 1
+          fi
 
-      echo "$name: VM created. Starting..."
-      sudo virsh start "$name"
+          mkdir -p "$vm_dir/tpm"
+          disk_path="$vm_dir/disk.qcow2"
+          if [ ! -f "$disk_path" ]; then
+            qemu-img create -f qcow2 "$disk_path" 100G
+          fi
+
+          sudo virt-install \\
+            --name "$name" \\
+            --memory "$memory_mib" \\
+            --vcpus "$cpus" \\
+            --disk "path=$disk_path,format=qcow2,bus=virtio" \\
+            --disk "path=$iso_path,device=cdrom,permanent=yes" \\
+            --import \\
+            --os-variant win11 \\
+            --virt-type kvm \\
+            --network "bridge=br-$name,model=virtio" \\
+            --graphics spice,port="$spice_port",listen=127.0.0.1 \\
+            --video qxl \\
+            --uefi \\
+            --tpm model=tpm-tis,version=2.0 \\
+            --noautoconsole \\
+            --noreboot
+
+          sudo virsh start "$name"
+          ;;
+        *)
+          echo "Unknown module type for libvirt backend: $module_type" >&2
+          exit 1
+          ;;
+      esac
     fi
 
-    # Copy provisioning script to VM (do not execute)
-    echo "$name: copying provision.ps1 to guest"
-    sleep 10  # Wait for SSH to be available
-    scp -P "$ssh_port" -o StrictHostKeyChecking=no \\
-      "modules/$name/provision.ps1" "$USER@localhost:C:\\\\provision.ps1" || \\
-      echo "$name: could not copy provision.ps1 (SSH may not be ready yet). Run manually."
+    # Post-start tasks
+    case "$module_type" in
+      nixos)
+        echo "$name: synchronizing mise config"
+        sleep 15  # Wait for SSH
+        ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$USER@localhost" \\
+          "mkdir -p /home/dev/.config/mise" 2>/dev/null || true
+        scp -P "$ssh_port" -o StrictHostKeyChecking=no \\
+          "modules/$name/mise.toml" "$USER@localhost:/home/dev/.config/mise/config.toml" 2>/dev/null || true
+        ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$USER@localhost" \\
+          "cd /home/dev && mise install" 2>/dev/null || true
+        ;;
+      windows)
+        echo "$name: copying provision.ps1 to guest"
+        sleep 10
+        scp -P "$ssh_port" -o StrictHostKeyChecking=no \\
+          "modules/$name/provision.ps1" "$USER@localhost:C:\\\\provision.ps1" || \\
+          echo "$name: could not copy provision.ps1 (SSH may not be ready yet). Run manually."
+        ;;
+    esac
 
     echo "$name: ready"
-    echo "  SSH:    ssh -p $ssh_port $USER@localhost"
+    echo "  SSH:    mise run vm-ssh $name"
     echo "  Console: mise run vm-console $name"
     ;;
   *)
-    echo "Unknown module type: $module_type" >&2
+    echo "Unknown backend: $module_backend" >&2
     exit 1
     ;;
 esac
@@ -292,7 +363,7 @@ esac
 
 [tasks.vm-stop]
 description = "Gracefully stop a VM and keep its data"
-usage = 'arg "<module>" help="Module name, such as sandbox or win11-base"'
+usage = 'arg "<module>" help="Module name, such as sandbox, nix-secure-base, or win11-base"'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -304,11 +375,11 @@ if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/modul
 fi
 
 module_toml="modules/$name/module.toml"
-module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
-[ -z "$module_type" ] && module_type="nixos"
+module_backend="$(grep -E '^backend' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_backend" ] && module_backend="lima"
 
-case "$module_type" in
-  nixos)
+case "$module_backend" in
+  lima)
     if [ ! -f "$LIMA_HOME/$name/lima.yaml" ]; then
       echo "$name: not created; nothing to stop"
       exit 0
@@ -331,7 +402,7 @@ case "$module_type" in
       echo "$name: stopped; disk retained"
     fi
     ;;
-  windows)
+  libvirt)
     if ! virsh dominfo "$name" >/dev/null 2>&1; then
       echo "$name: not created; nothing to stop"
       exit 0
@@ -346,7 +417,7 @@ case "$module_type" in
     fi
     ;;
   *)
-    echo "Unknown module type: $module_type" >&2
+    echo "Unknown backend: $module_backend" >&2
     exit 1
     ;;
 esac
@@ -360,7 +431,7 @@ set -euo pipefail
 
 failed=0
 
-# Stop Lima (NixOS) VMs
+# Stop Lima VMs
 if [ -d "$LIMA_HOME" ]; then
   instances="$(limactl list --quiet 2>/dev/null || true)"
   if [ -n "$instances" ]; then
@@ -380,7 +451,7 @@ if [ -d "$LIMA_HOME" ]; then
   fi
 fi
 
-# Stop libvirt (Windows) VMs
+# Stop libvirt VMs
 for domain in $(sudo virsh list --name 2>/dev/null || true); do
   state="$(sudo virsh domstate "$domain" 2>/dev/null || echo "unknown")"
   if [ "$state" != "shut off" ]; then
@@ -401,7 +472,7 @@ exit "$failed"
 
 [tasks.vm-destroy]
 description = "Delete a VM and its persisted data after confirmation"
-usage = 'arg "<module>" help="Module name, such as sandbox or win11-base"'
+usage = 'arg "<module>" help="Module name, such as sandbox, nix-secure-base, or win11-base"'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -413,11 +484,11 @@ if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/modul
 fi
 
 module_toml="modules/$name/module.toml"
-module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
-[ -z "$module_type" ] && module_type="nixos"
+module_backend="$(grep -E '^backend' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_backend" ] && module_backend="lima"
 
-case "$module_type" in
-  nixos)
+case "$module_backend" in
+  lima)
     if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
       echo "Refusing to use unexpected state paths." >&2
       exit 1
@@ -449,7 +520,7 @@ case "$module_type" in
     fi
     echo "$name: VM data deleted"
     ;;
-  windows)
+  libvirt)
     vm_dir="$LIBVIRT_STATE_DIR/$name"
     if [ ! -e "$vm_dir" ] && ! virsh dominfo "$name" >/dev/null 2>&1; then
       echo "$name: no VM data to delete"
@@ -467,20 +538,18 @@ case "$module_type" in
       exit 1
     fi
 
-    # Destroy and undefine the domain
     if virsh dominfo "$name" >/dev/null 2>&1; then
       sudo virsh destroy "$name" 2>/dev/null || true
       sudo virsh undefine "$name" --nvram 2>/dev/null || sudo virsh undefine "$name"
     fi
 
-    # Remove state directory
     if [ -d "$vm_dir" ]; then
       rm -rf "$vm_dir"
     fi
     echo "$name: VM data deleted"
     ;;
   *)
-    echo "Unknown module type: $module_type" >&2
+    echo "Unknown backend: $module_backend" >&2
     exit 1
     ;;
 esac
@@ -538,7 +607,6 @@ for domain in $(sudo virsh list --all --name 2>/dev/null || true); do
   fi
 done
 
-# Remove libvirt state directory
 if [ -d "$LIBVIRT_STATE_DIR" ]; then
   rm -rf "${LIBVIRT_STATE_DIR:?}"
 fi
@@ -552,8 +620,8 @@ echo "All project VM data deleted."
 '''
 
 [tasks.vm-console]
-description = "Open graphical console for a Windows VM"
-usage = 'arg "<module>" help="Windows module name, such as win11-base"'
+description = "Open graphical console for a libvirt-backed VM"
+usage = 'arg "<module>" help="Module name with libvirt backend, such as nix-secure-base or win11-base"'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -565,11 +633,11 @@ if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/modul
 fi
 
 module_toml="modules/$name/module.toml"
-module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
-[ -z "$module_type" ] && module_type="nixos"
+module_backend="$(grep -E '^backend' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_backend" ] && module_backend="lima"
 
-if [ "$module_type" != "windows" ]; then
-  echo "$name: vm-console is only available for Windows modules" >&2
+if [ "$module_backend" != "libvirt" ]; then
+  echo "$name: vm-console is only available for libvirt-backed modules" >&2
   exit 1
 fi
 
@@ -590,7 +658,7 @@ virt-viewer --connect qemu+ssh:///system/"$name"
 
 [tasks.vm-ssh]
 description = "SSH into a VM"
-usage = 'arg "<module>" help="Module name, such as sandbox or win11-base"'
+usage = 'arg "<module>" help="Module name, such as sandbox, nix-secure-base, or win11-base"'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -602,18 +670,18 @@ if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/modul
 fi
 
 module_toml="modules/$name/module.toml"
-module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
-[ -z "$module_type" ] && module_type="nixos"
+module_backend="$(grep -E '^backend' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_backend" ] && module_backend="lima"
 
-case "$module_type" in
-  nixos)
+case "$module_backend" in
+  lima)
     if [ ! -f "$LIMA_HOME/$name/lima.yaml" ]; then
       echo "$name: not created. Run: mise run vm-start $name" >&2
       exit 1
     fi
     limactl shell "$name"
     ;;
-  windows)
+  libvirt)
     ssh_port="$(grep -E '^ssh_port' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
     if ! virsh dominfo "$name" >/dev/null 2>&1; then
       echo "$name: VM not found. Run: mise run vm-start $name" >&2
@@ -627,7 +695,7 @@ case "$module_type" in
     ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$USER@localhost"
     ;;
   *)
-    echo "Unknown module type: $module_type" >&2
+    echo "Unknown backend: $module_backend" >&2
     exit 1
     ;;
 esac
