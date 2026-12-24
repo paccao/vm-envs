@@ -12,6 +12,7 @@ names = { apt = "qemu-system-x86", dnf = "qemu-system-x86-core", pacman = "qemu-
 [bootstrap.packages.qemu-img]
 names = { apt = "qemu-utils", dnf = "qemu-img", pacman = "qemu-img" }
 
+# UEFI firmware lets QEMU boot the NixOS EFI image.
 [bootstrap.packages.ovmf]
 names = { apt = "ovmf", dnf = "edk2-ovmf", pacman = "edk2-ovmf" }
 

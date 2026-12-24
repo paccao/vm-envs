@@ -1,6 +1,7 @@
 {
   description = "Declarative NixOS development VMs";
 
+  # Pin NixOS and Lima integration to compatible package sets.
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
@@ -18,6 +19,7 @@
       pkgs = nixpkgs.legacyPackages.${system};
       lib = nixpkgs.lib;
 
+      # Discover modules and validate their TOML metadata.
       modulesDir = ./modules;
       moduleNames = builtins.attrNames (
         lib.filterAttrs (_: type: type == "directory") (builtins.readDir modulesDir)
@@ -44,6 +46,7 @@
           meta
       );
 
+      # Combine shared, Lima, and module-specific configuration per VM.
       nixosConfigurations = lib.mapAttrs (
         name: _meta:
         lib.nixosSystem {
@@ -59,6 +62,7 @@
         }
       ) metadata;
 
+      # Build a QEMU disk image and matching Lima template for each system.
       mkImage = cfg: cfg.config.system.build.images.qemu-efi;
 
       mkTemplate =
@@ -68,6 +72,7 @@
           image = mkImage cfg;
           imagePath = "${image}/${image.passthru.filePath}";
         in
+        # Generate Lima YAML with host mounts and forwarding disabled.
         pkgs.writeText "lima-${name}.yaml" ''
           os: "Linux"
           arch: "x86_64"
