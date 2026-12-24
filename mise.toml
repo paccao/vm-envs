@@ -1,59 +1,419 @@
 [tools]
-python = "3.13.11"
+lima = "2.3.1"
 
 [env]
 NIX_CONFIG = "experimental-features = nix-command flakes"
-_.python.venv = { path = ".venv", create = true }
+STATE_DIR = "{{config_root}}/.state"
+LIMA_HOME = "{{config_root}}/.state/lima"
 
 [bootstrap.packages.qemu-system-x86]
-names = { apt = "qemu-system-x86", dnf = "qemu-system-x86-core", pacman = "qemu-desktop" }
+names = { apt = "qemu-system-x86", dnf = "qemu-system-x86-core", pacman = "qemu-system-x86" }
 
 [bootstrap.packages.qemu-img]
 names = { apt = "qemu-utils", dnf = "qemu-img", pacman = "qemu-img" }
+
+# UEFI firmware lets QEMU boot the NixOS EFI image.
+[bootstrap.packages.ovmf]
+names = { apt = "ovmf", dnf = "edk2-ovmf", pacman = "edk2-ovmf" }
 
 [bootstrap.packages.openssh-client]
 names = { apt = "openssh-client", dnf = "openssh-clients", pacman = "openssh" }
 
 [bootstrap.packages.nix]
-names = { apt = "nix-bin", dnf = "nix", pacman = "nix" }
+names = { apt = "nix-setup-systemd", dnf = "nix", pacman = "nix" }
 
 [tasks.setup]
 description = "Bootstrap host packages and project tools"
-run = [
-    "mise bootstrap packages apply --yes",
-    "nix flake lock",
-    "mise install",
-    "mise lock",
-    "python scripts/vmctl.py check",
-]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$(uname -m)" != "x86_64" ]; then
+  echo "This project currently builds x86_64 Linux guests." >&2
+  exit 1
+fi
+
+mise bootstrap packages apply --yes
+nix flake lock
+mise install
+mise lock
+
+for command in qemu-system-x86_64 qemu-img nix limactl ssh scp ssh-keygen; do
+  if ! command -v "$command" >/dev/null 2>&1; then
+    echo "Missing host command: $command" >&2
+    echo "Run mise run setup again after fixing host package installation." >&2
+    exit 1
+  fi
+done
+
+shopt -s nullglob
+firmware=(
+  /usr/share/OVMF/OVMF_CODE*.fd
+  /usr/share/edk2/ovmf/OVMF_CODE*.fd
+  /usr/share/edk2/ovmf/OVMF_CODE*.qcow2
+  /usr/share/edk2/x64/OVMF_CODE*.fd
+  /usr/share/qemu/ovmf-x86_64*.bin
+)
+if [ -z "${firmware[0]:-}" ]; then
+  echo "Warning: no OVMF/edk2 UEFI firmware found in standard locations." >&2
+  echo "QEMU may fail to boot the UEFI image; install ovmf/edk2-ovmf if needed." >&2
+fi
+
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+  echo "KVM is available; QEMU can use hardware acceleration."
+else
+  echo "Warning: /dev/kvm is not available to this user; QEMU will fall back to TCG (slow)." >&2
+fi
+
+echo "Host prerequisites look present."
+'''
 
 [tasks.vm-list]
 description = "List all VM modules and their state"
-run = "python scripts/vmctl.py list"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+shopt -s nullglob
+configs=(modules/*/module.toml)
+if [ -z "${configs[0]:-}" ]; then
+  echo "No VM modules found."
+  exit 0
+fi
+
+status_format='{% raw %}{{.Status}}{% endraw %}'
+
+printf '%-20s %s\n' "MODULE" "STATE"
+for config in "${configs[@]}"; do
+  name="$(basename "$(dirname "$config")")"
+  instance_dir="$LIMA_HOME/$name"
+  if [ -f "$instance_dir/lima.yaml" ]; then
+    state="$(limactl list "$name" --format "$status_format" 2>/dev/null || echo "unknown")"
+  elif [ -e "$instance_dir" ]; then
+    state="partial"
+  else
+    state="not created"
+  fi
+  state="$(printf '%s' "$state" | tr '[:upper:]' '[:lower:]')"
+  printf '%-20s %s\n' "$name" "$state"
+done
+'''
 
 [tasks.vm-start]
 description = "Build and start a VM module"
-usage = 'arg "<module>" help="Module name, such as nix_test"'
-run = 'python scripts/vmctl.py start "${usage_module?}"'
+usage = 'arg "<module>" help="Module name, such as sandbox"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+name="${usage_module:?}"
+if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/module.toml" ]; then
+  echo "Unknown module: $name" >&2
+  echo "Available modules:" >&2
+  shopt -s nullglob
+  for config in modules/*/module.toml; do
+    echo "  $(basename "$(dirname "$config")")" >&2
+  done
+  exit 1
+fi
+
+status_format='{% raw %}{{.Status}}{% endraw %}'
+if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+  echo "Refusing to use unexpected state paths." >&2
+  exit 1
+fi
+instance_dir="$LIMA_HOME/$name"
+
+if [ -e "$instance_dir" ] && [ ! -f "$instance_dir/lima.yaml" ]; then
+  echo "$name: partial instance data exists at $instance_dir" >&2
+  echo "Resolve or remove $instance_dir before retrying." >&2
+  exit 1
+fi
+
+status=""
+if [ -f "$instance_dir/lima.yaml" ]; then
+  if ! status="$(limactl list "$name" --format "$status_format")"; then
+    echo "$name: cannot read Lima instance status" >&2
+    echo "Inspect or remove $instance_dir, or run: mise run vm-destroy $name" >&2
+    exit 1
+  fi
+  status="$(printf '%s' "$status" | tr '[:upper:]' '[:lower:]')"
+fi
+
+if [ -z "$status" ]; then
+  echo "$name: building NixOS image"
+  nix build --no-link ".#packages.x86_64-linux.${name}-image"
+  echo "$name: preparing Lima template"
+  template="$(nix build --no-link --print-out-paths ".#packages.x86_64-linux.${name}-template")"
+  echo "$name: creating Lima instance"
+  if ! limactl create --name "$name" --tty=false "$template"; then
+    rm -rf "$instance_dir"
+    echo "$name: instance creation failed; removed partial instance data" >&2
+    exit 1
+  fi
+  status="stopped"
+fi
+
+if [ "$status" != "running" ]; then
+  echo "$name: starting VM"
+  limactl start --tty=false "$name"
+fi
+
+echo "$name: synchronizing mise config"
+limactl shell --workdir /home/dev "$name" -- mkdir -p /home/dev/.config/mise
+limactl copy "modules/$name/mise.toml" "$name:/home/dev/.config/mise/config.toml"
+limactl shell --workdir /home/dev "$name" -- mise install
+echo "$name: ready"
+'''
 
 [tasks.vm-stop]
 description = "Gracefully stop a VM and keep its data"
-usage = 'arg "<module>" help="Module name, such as nix_test"'
-run = 'python scripts/vmctl.py stop "${usage_module?}"'
+usage = 'arg "<module>" help="Module name, such as sandbox"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+name="${usage_module:?}"
+if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/module.toml" ]; then
+  echo "Unknown module: $name" >&2
+  exit 1
+fi
+
+if [ ! -f "$LIMA_HOME/$name/lima.yaml" ]; then
+  echo "$name: not created; nothing to stop"
+  exit 0
+fi
+
+status_format='{% raw %}{{.Status}}{% endraw %}'
+if ! status="$(limactl list "$name" --format "$status_format" | tr '[:upper:]' '[:lower:]')"; then
+  echo "$name: cannot read Lima instance status" >&2
+  exit 1
+fi
+
+if [ "$status" = "stopped" ]; then
+  echo "$name: already stopped"
+elif [ "$status" = "running" ]; then
+  limactl stop "$name"
+  echo "$name: stopped; disk retained"
+else
+  echo "$name: status is $status; attempting graceful stop" >&2
+  limactl stop "$name"
+  echo "$name: stopped; disk retained"
+fi
+'''
 
 [tasks.vm-stop-all]
 description = "Gracefully stop all VMs and keep their data"
-run = "python scripts/vmctl.py stop-all"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ ! -d "$LIMA_HOME" ]; then
+  echo "No VMs to stop."
+  exit 0
+fi
+
+instances="$(limactl list --quiet)"
+if [ -z "$instances" ]; then
+  echo "No VMs to stop."
+  exit 0
+fi
+
+status_format='{% raw %}{{.Status}}{% endraw %}'
+failed=0
+
+while IFS= read -r name; do
+  [ -n "$name" ] || continue
+  if ! status="$(limactl list "$name" --format "$status_format" 2>/dev/null | tr '[:upper:]' '[:lower:]')"; then
+    echo "$name: cannot read Lima instance status" >&2
+    failed=1
+    continue
+  fi
+  if [ "$status" = "stopped" ]; then
+    echo "$name: already stopped"
+  elif [ "$status" = "running" ]; then
+    if limactl stop "$name"; then
+      echo "$name: stopped; disk retained"
+    else
+      echo "$name: failed to stop" >&2
+      failed=1
+    fi
+  else
+    echo "$name: status is $status; attempting graceful stop" >&2
+    if limactl stop "$name"; then
+      echo "$name: stopped; disk retained"
+    else
+      echo "$name: failed to stop" >&2
+      failed=1
+    fi
+  fi
+done <<< "$instances"
+
+exit "$failed"
+'''
 
 [tasks.vm-destroy]
 description = "Delete a VM and its persisted data after confirmation"
-usage = 'arg "<module>" help="Module name, such as nix_test"'
-run = 'python scripts/vmctl.py destroy "${usage_module?}"'
+usage = 'arg "<module>" help="Module name, such as sandbox"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+name="${usage_module:?}"
+if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/module.toml" ]]; then
+  echo "Unknown module: $name" >&2
+  exit 1
+fi
+
+if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+  echo "Refusing to use unexpected state paths." >&2
+  exit 1
+fi
+
+instance_dir="$LIMA_HOME/$name"
+if [ ! -e "$instance_dir" ]; then
+  echo "$name: no VM data to delete"
+  exit 0
+fi
+
+printf 'Type DELETE %s to delete this VM and all its data: ' "$name"
+if ! read -r answer; then
+  echo
+  echo "No confirmation provided; no data was deleted." >&2
+  exit 1
+fi
+if [ "$answer" != "DELETE $name" ]; then
+  echo "Confirmation did not match; no data was deleted." >&2
+  exit 1
+fi
+
+if [ -f "$instance_dir/lima.yaml" ]; then
+  limactl delete --force "$name"
+elif [ -d "$instance_dir" ]; then
+  rm -rf "$instance_dir"
+else
+  rm -f "$instance_dir"
+fi
+echo "$name: VM data deleted"
+'''
 
 [tasks.vm-destroy-all]
 description = "Delete all VM data after confirmation"
-run = "python scripts/vmctl.py destroy-all"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+  echo "Refusing to use unexpected state paths." >&2
+  exit 1
+fi
+
+if [ ! -d "$LIMA_HOME" ]; then
+  echo "No VM data to delete."
+  exit 0
+fi
+
+printf 'Type DELETE ALL to delete all project VM data: '
+if ! read -r answer; then
+  echo
+  echo "No confirmation provided; no data was deleted." >&2
+  exit 1
+fi
+if [ "$answer" != "DELETE ALL" ]; then
+  echo "Confirmation did not match; no data was deleted." >&2
+  exit 1
+fi
+
+instances="$(limactl list --quiet)"
+failed=0
+while IFS= read -r instance; do
+  [ -n "$instance" ] || continue
+  if [ -f "$LIMA_HOME/$instance/lima.yaml" ]; then
+    if ! limactl delete --force "$instance"; then
+      echo "$instance: failed to delete" >&2
+      failed=1
+    fi
+  else
+    rm -rf "$LIMA_HOME/$instance"
+  fi
+done <<< "$instances"
+
+if [ "$failed" -ne 0 ]; then
+  echo "Some VMs could not be deleted; remaining data was kept." >&2
+  exit 1
+fi
+
+rm -rf "${LIMA_HOME:?}"
+echo "All project VM data deleted."
+'''
 
 [tasks.self-destruct]
-description = "Stop VMs and remove project VM data and virtualenv"
-run = "python scripts/vmctl.py self-destruct"
+description = "Stop VMs and remove project VM data and mise tooling"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+printf 'Type SELF-DESTRUCT to delete all project VM data, uninstall project mise tools, and untrust this config: '
+if ! read -r answer; then
+  echo
+  echo "No confirmation provided; nothing was removed." >&2
+  exit 1
+fi
+if [ "$answer" != "SELF-DESTRUCT" ]; then
+  echo "Confirmation did not match; nothing was removed." >&2
+  exit 1
+fi
+
+if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+  echo "Refusing to use unexpected state paths." >&2
+  exit 1
+fi
+
+cleanup_failed=0
+
+if [ -d "$LIMA_HOME" ]; then
+  if ! command -v limactl >/dev/null 2>&1; then
+    echo "limactl is required to stop project VMs; keeping $STATE_DIR." >&2
+    cleanup_failed=1
+  else
+    if ! instances="$(limactl list --quiet)"; then
+      echo "Cannot list project VMs; keeping $STATE_DIR." >&2
+      cleanup_failed=1
+      instances=""
+    fi
+    while IFS= read -r instance; do
+      [ -n "$instance" ] || continue
+      if ! limactl delete --force "$instance"; then
+        echo "$instance: failed to delete" >&2
+        cleanup_failed=1
+      fi
+    done <<< "$instances"
+  fi
+fi
+
+if [ "$cleanup_failed" -eq 0 ]; then
+  if ! rm -rf "${STATE_DIR:?}"; then
+    echo "Failed to remove $STATE_DIR." >&2
+    cleanup_failed=1
+  fi
+else
+  echo "Keeping $STATE_DIR for manual recovery." >&2
+fi
+
+if ! mise uninstall --project --yes; then
+  echo "Failed to uninstall project mise tools." >&2
+  cleanup_failed=1
+fi
+if ! mise trust --untrust; then
+  echo "Failed to untrust the project mise config." >&2
+  cleanup_failed=1
+fi
+
+if [ "$cleanup_failed" -ne 0 ]; then
+  echo "Self-destruct finished with errors; see messages above." >&2
+  exit 1
+fi
+
+echo "Removed project VM data and project mise tools."
+echo "Host system packages (QEMU, OVMF, Nix, OpenSSH) and mise itself were left installed."
+'''
