@@ -30,9 +30,15 @@ for module_dir in "$MODULES_DIR"/*/; do
   module_toml="$module_dir/module.toml"
   [ -f "$module_toml" ] || continue
 
-  # Check backend
-  module_backend="$(grep -E '^backend' "$module_toml" | cut -d'"' -f2)"
-  [ "$module_backend" = "libvirt" ] || continue
+  # Check type — libvirt-backed modules are nixos-libvirt and windows-libvirt
+  module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
+  case "$module_type" in
+    nixos-libvirt|windows-libvirt)
+      ;;
+    *)
+      continue
+      ;;
+  esac
 
   echo "Setting up network for module: $module_name"
 

@@ -33,11 +33,12 @@
           );
           isPositiveInt = value: builtins.isInt value && value > 0;
           isPort = value: builtins.isInt value && value >= 1 && value <= 65535;
+          validTypes = [ "nixos-lima" "nixos-libvirt" "windows-libvirt" ];
         in
         if (meta.name or null) != name then
           throw "modules/${name}/module.toml must set name = \"${name}\""
-        else if (meta.type or "nixos") != "nixos" && (meta.type or "nixos") != "windows" then
-          throw "modules/${name}/module.toml must set type to \"nixos\" or \"windows\""
+        else if !builtins.elem (meta.type or "") validTypes then
+          throw "modules/${name}/module.toml must set type to one of: nixos-lima, nixos-libvirt, windows-libvirt"
         else if !(isPositiveInt (meta.cpus or null)) then
           throw "modules/${name}/module.toml must set cpus to a positive integer"
         else if !(isPositiveInt (meta.memory_mib or null)) then
@@ -48,10 +49,10 @@
           meta
       );
 
-      # Only NixOS modules get NixOS configurations.
-      # All nixos modules get images; only backend="lima" modules get Lima templates.
-      nixosModuleNames = lib.filter (name: metadata.${name}.type or "nixos" == "nixos") moduleNames;
-      limaModuleNames = lib.filter (name: (metadata.${name}.backend or "lima") == "lima") nixosModuleNames;
+      # NixOS modules (both lima and libvirt backends) get NixOS configurations.
+      # Only nixos-lima modules get Lima templates.
+      nixosModuleNames = lib.filter (name: lib.hasPrefix "nixos" metadata.${name}.type) moduleNames;
+      limaModuleNames = lib.filter (name: metadata.${name}.type == "nixos-lima") moduleNames;
 
       # Combine shared, Lima, and module-specific configuration per VM.
       nixosConfigurations = lib.mapAttrs (
@@ -118,7 +119,7 @@
           name:
           let
             cfg = nixosConfigurations.${name};
-            isLima = (metadata.${name}.backend or "lima") == "lima";
+            isLima = metadata.${name}.type == "nixos-lima";
           in
           [
             {
