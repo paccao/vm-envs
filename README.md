@@ -8,19 +8,40 @@ This project lets you spin up persistent virtual machines declaratively and idem
 
 ## Available modules
 
-- **sandbox**
-  A playground where I try out NixOS
+- **sandbox** (type: `nixos`)
+  A playground where I try out NixOS. Runs via Lima.
+
+- **win11-base** (type: `windows`)
+  A Windows 11 sandbox for analyzing potentially malicious files. Runs via libvirt/QEMU with strict network isolation.
 
 Each module lives in `modules/<name>/` and contains:
 
-- `module.toml` - VM metadata (`name`, `memory_mib`, `cpus`, `ssh_port`).
-- `nixos.nix` - module-specific NixOS configuration.
-- `mise.toml` - mise configuration synchronized into the guest on start.
+- `module.toml` - VM metadata (`name`, `type`, `memory_mib`, `cpus`, `ssh_port`, plus type-specific fields).
+- `nixos.nix` - module-specific NixOS configuration (nixos modules only).
+- `mise.toml` - mise configuration synchronized into the guest on start (nixos modules only).
+- `provision.ps1` - PowerShell provisioning script (windows modules only, run manually).
+- `iso/` - Windows ISO files (windows modules only, gitignored).
+
+## Module types
+
+### `nixos` — Lima + NixOS
 
 The flake reads `module.toml` and exposes a `nixosConfigurations.<name>` system
 plus `<name>-image` and `<name>-template` packages under `packages.x86_64-linux`.
 The image is a NixOS `qemu-efi` qcow2 image, and the template is the per-module
 Lima configuration for QEMU.
+
+### `windows` — libvirt + QEMU/KVM
+
+Windows modules are managed by libvirt. Each module gets its own isolated
+bridge network (`br-<name>`) with nftables firewall rules that block all
+private network access while allowing internet egress via masquerade NAT.
+
+Windows module `module.toml` fields:
+
+- `iso_path` - path to the Windows 11 ISO (must exist before `vm-start`)
+- `spice_port` - host port for SPICE graphical console
+- `ip_address` - static IP for the VM on its isolated bridge
 
 ## Host assumptions
 
@@ -28,12 +49,13 @@ Lima configuration for QEMU.
 - mise already installed; shell activation is configured by the user.
 - Package bootstrap mappings are provided for apt, dnf, and pacman.
 - `setup` installs QEMU, QEMU image utilities, OVMF/edk2 UEFI firmware, Nix,
-  and OpenSSH client tools from `[bootstrap.packages]`.
+  OpenSSH client tools, libvirt, virt-install, virt-viewer, swtpm, and nftables
+  from `[bootstrap.packages]`.
 - On apt hosts, the Nix bootstrap uses `nix-setup-systemd` to configure the
   Nix daemon and `/etc/nix/nix.conf`.
 - Lima (`limactl`) is installed as a mise-managed project tool.
 - Nix must be usable by your user (for example, a running Nix daemon with
-  access) to resolve `flake.lock` and build images.
+  access) to resolve `flake.lock` and build NixOS images.
 - KVM is preferred (`/dev/kvm` readable and writable). QEMU can fall back to
   TCG, which is much slower.
 
@@ -48,7 +70,8 @@ Review the project files, trust the mise config once, then run:
     mise run setup
 
 The setup task applies declared host packages, creates/updates `flake.lock`
-and `mise.lock`, installs project tools, and checks host prerequisites.
+and `mise.lock`, installs project tools, configures libvirt networks and
+nftables firewall rules for Windows modules, and checks host prerequisites.
 Commit both lockfiles.
 
 ## VM tasks
@@ -59,7 +82,11 @@ Commit both lockfiles.
     mise run vm-stop-all
     mise run vm-destroy <module_name>
     mise run vm-destroy-all
+    mise run vm-console <module_name>   # Windows modules only
+    mise run vm-ssh <module_name>
     mise run self-destruct
+
+### NixOS modules (Lima)
 
 On first start for a module, `vm-start` builds its NixOS image and Lima
 template, creates the Lima instance, starts it, copies the module's `mise.toml`
@@ -70,22 +97,30 @@ mise config again.
 NixOS and `module.toml` changes are baked into a VM when it is created. Back up
 anything needed, then destroy and recreate the VM to apply them.
 
-`vm-stop` and `vm-stop-all` retain the VM disks. Destroy tasks prompt for exact
-confirmation before removing VM data. `vm-destroy-all` removes all project Lima
-state, including the shared generated SSH key. `self-destruct` also deletes the
-project `.state` directory, uninstalls installed versions requested by this
-project's mise config (`mise uninstall --project --yes`), and untrusts the
-project mise config. If a VM cannot be deleted, `self-destruct` keeps `.state`
-for manual recovery, still attempts the mise cleanup, and exits nonzero.
-Installed versions are shared with other projects, so another project may need
-to reinstall the same version later. Self-destruct deliberately leaves QEMU,
-OVMF, Nix, OpenSSH, mise itself, and other host packages installed. Trust the
-mise config again before using the project after self-destruct.
+### Windows modules (libvirt)
 
-Lima state, VM disks, generated SSH keys, logs, and known-host records are kept
-under `.state/lima`, which is ignored by Git. The NixOS image is built into the
-Nix store and supplied to Lima at creation. These tasks do not run Nix garbage
-collection.
+On first start, `vm-start` verifies the Windows ISO exists at `iso_path`,
+creates a qcow2 disk, generates a libvirt domain with UEFI, TPM 2.0 (swtpm),
+SPICE console, and virtio drivers, then starts the VM. The module's
+`provision.ps1` is copied to the guest via SSH but not executed — run it
+manually inside the guest.
+
+Connect to the graphical console with:
+
+    mise run vm-console <module_name>
+
+This opens `virt-viewer` with SPICE tunneled over SSH.
+
+## Network isolation (Windows modules)
+
+Each Windows module runs on its own libvirt bridge (`br-<name>`) with a
+dedicated subnet. nftables rules provide zero-trust isolation:
+
+- **L2**: Bridge forwarding between VM ports is dropped — VMs cannot talk to each other.
+- **L3**: All private networks (RFC1918, loopback, link-local, CGNAT) are blocked.
+- **L3**: Host access is blocked except for established connections.
+- **L2**: libvirt `clean-traffic` nwfilter prevents IP/MAC/ARP spoofing.
+- Internet access is provided via masquerade NAT.
 
 ## Isolation
 
@@ -113,3 +148,9 @@ enabled for guest access.
 
 Private host SSH keys are never copied to the guest. The guest stores the public
 key required for login and its own SSH host key.
+
+Lima state, VM disks, generated SSH keys, logs, and known-host records are kept
+under `.state/lima`, which is ignored by Git. Libvirt state for Windows modules
+is kept under `.state/libvirt`, also ignored by Git. The NixOS image is built
+into the Nix store and supplied to Lima at creation. These tasks do not run Nix
+garbage collection.
