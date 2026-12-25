@@ -1,5 +1,6 @@
 name = "nix-secure-base"
-type = "nixos-libvirt"
+type = "nixos"
+backend = "libvirt"
 memory_mib = 4096
 cpus = 2
 ssh_port = 2293

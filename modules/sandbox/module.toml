@@ -1,5 +1,6 @@
 name = "sandbox"
-type = "nixos-lima"
+type = "nixos"
+backend = "lima"
 memory_mib = 4096
 cpus = 2
 ssh_port = 2291
