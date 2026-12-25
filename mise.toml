@@ -27,8 +27,9 @@ names = { apt = "nix-setup-systemd", dnf = "nix", pacman = "nix" }
 [bootstrap.packages.libvirt-daemon]
 names = { apt = "libvirt-daemon-system", dnf = "libvirt-daemon", pacman = "libvirt" }
 
-[bootstrap.packages.virt-install]
-names = { apt = "virt-install", dnf = "virt-install", pacman = "virt-install" }
+# TODO: Fix - cant install this but I havent tested windows yet - it might be required by windows
+# [bootstrap.packages.virt-install]
+# names = { apt = "virt-install", dnf = "virt-install", pacman = "virt-install" }
 
 [bootstrap.packages.virt-viewer]
 names = { apt = "virt-viewer", dnf = "virt-viewer", pacman = "virt-viewer" }
