@@ -5,6 +5,7 @@ lima = "2.3.1"
 NIX_CONFIG = "experimental-features = nix-command flakes"
 STATE_DIR = "{{config_root}}/.state"
 LIMA_HOME = "{{config_root}}/.state/lima"
+LIBVIRT_STATE_DIR = "{{config_root}}/.state/libvirt"
 
 [bootstrap.packages.qemu-system-x86]
 names = { apt = "qemu-system-x86", dnf = "qemu-system-x86-core", pacman = "qemu-system-x86" }
@@ -12,7 +13,7 @@ names = { apt = "qemu-system-x86", dnf = "qemu-system-x86-core", pacman = "qemu-
 [bootstrap.packages.qemu-img]
 names = { apt = "qemu-utils", dnf = "qemu-img", pacman = "qemu-img" }
 
-# UEFI firmware lets QEMU boot the NixOS EFI image.
+# UEFI firmware lets QEMU boot the NixOS EFI image and Windows UEFI install.
 [bootstrap.packages.ovmf]
 names = { apt = "ovmf", dnf = "edk2-ovmf", pacman = "edk2-ovmf" }
 
@@ -21,6 +22,23 @@ names = { apt = "openssh-client", dnf = "openssh-clients", pacman = "openssh" }
 
 [bootstrap.packages.nix]
 names = { apt = "nix-setup-systemd", dnf = "nix", pacman = "nix" }
+
+# Libvirt stack for Windows modules.
+[bootstrap.packages.libvirt-daemon]
+names = { apt = "libvirt-daemon-system", dnf = "libvirt-daemon", pacman = "libvirt" }
+
+# TODO: Fix - cant install this but I havent tested windows yet - it might be required by windows
+# [bootstrap.packages.virt-install]
+# names = { apt = "virt-install", dnf = "virt-install", pacman = "virt-install" }
+
+[bootstrap.packages.virt-viewer]
+names = { apt = "virt-viewer", dnf = "virt-viewer", pacman = "virt-viewer" }
+
+[bootstrap.packages.swtpm]
+names = { apt = "swtpm", dnf = "swtpm", pacman = "swtpm" }
+
+[bootstrap.packages.nftables]
+names = { apt = "nftables", dnf = "nftables", pacman = "nftables" }
 
 [tasks.setup]
 description = "Bootstrap host packages and project tools"
@@ -38,7 +56,7 @@ nix flake lock
 mise install
 mise lock
 
-for command in qemu-system-x86_64 qemu-img nix limactl ssh scp ssh-keygen; do
+for command in qemu-system-x86_64 qemu-img nix limactl ssh scp ssh-keygen virsh virt-install virt-viewer swtpm nft; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "Missing host command: $command" >&2
     echo "Run mise run setup again after fixing host package installation." >&2
@@ -51,18 +69,24 @@ firmware=(
   /usr/share/OVMF/OVMF_CODE*.fd
   /usr/share/edk2/ovmf/OVMF_CODE*.fd
   /usr/share/edk2/ovmf/OVMF_CODE*.qcow2
-  /usr/share/edk2/x64/OVMF_CODE*.fd
+  /etc/libvirt/qemu/nvram
   /usr/share/qemu/ovmf-x86_64*.bin
 )
 if [ -z "${firmware[0]:-}" ]; then
   echo "Warning: no OVMF/edk2 UEFI firmware found in standard locations." >&2
-  echo "QEMU may fail to boot the UEFI image; install ovmf/edk2-ovmf if needed." >&2
+  echo "QEMU may fail to boot UEFI images; install ovmf/edk2-ovmf if needed." >&2
 fi
 
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
   echo "KVM is available; QEMU can use hardware acceleration."
 else
   echo "Warning: /dev/kvm is not available to this user; QEMU will fall back to TCG (slow)." >&2
+fi
+
+# Set up libvirt networks and firewall for Windows modules
+if [ -x scripts/libvirt-setup.sh ]; then
+  echo "Setting up libvirt networks for Windows modules..."
+  scripts/libvirt-setup.sh
 fi
 
 echo "Host prerequisites look present."
@@ -83,25 +107,42 @@ fi
 
 status_format='{% raw %}{{.Status}}{% endraw %}'
 
-printf '%-20s %s\n' "MODULE" "STATE"
+printf '%-20s %-10s %s\n' "MODULE" "TYPE" "STATE"
 for config in "${configs[@]}"; do
   name="$(basename "$(dirname "$config")")"
-  instance_dir="$LIMA_HOME/$name"
-  if [ -f "$instance_dir/lima.yaml" ]; then
-    state="$(limactl list "$name" --format "$status_format" 2>/dev/null || echo "unknown")"
-  elif [ -e "$instance_dir" ]; then
-    state="partial"
-  else
-    state="not created"
-  fi
+  module_type="$(grep -E '^type' "$config" | cut -d'"' -f2)"
+  [ -z "$module_type" ] && module_type="nixos"
+
+  case "$module_type" in
+    nixos)
+      instance_dir="$LIMA_HOME/$name"
+      if [ -f "$instance_dir/lima.yaml" ]; then
+        state="$(limactl list "$name" --format "$status_format" 2>/dev/null || echo "unknown")"
+      elif [ -e "$instance_dir" ]; then
+        state="partial"
+      else
+        state="not created"
+      fi
+      ;;
+    windows)
+      if virsh dominfo "$name" >/dev/null 2>&1; then
+        state="$(virsh domstate "$name" 2>/dev/null || echo "unknown")"
+      else
+        state="not created"
+      fi
+      ;;
+    *)
+      state="unknown type: $module_type"
+      ;;
+  esac
   state="$(printf '%s' "$state" | tr '[:upper:]' '[:lower:]')"
-  printf '%-20s %s\n' "$name" "$state"
+  printf '%-20s %-10s %s\n' "$name" "$module_type" "$state"
 done
 '''
 
 [tasks.vm-start]
 description = "Build and start a VM module"
-usage = 'arg "<module>" help="Module name, such as sandbox"'
+usage = 'arg "<module>" help="Module name, such as sandbox or win11-base"'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -117,58 +158,142 @@ if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/modul
   exit 1
 fi
 
-status_format='{% raw %}{{.Status}}{% endraw %}'
-if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
-  echo "Refusing to use unexpected state paths." >&2
-  exit 1
-fi
-instance_dir="$LIMA_HOME/$name"
+module_toml="modules/$name/module.toml"
+module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_type" ] && module_type="nixos"
 
-if [ -e "$instance_dir" ] && [ ! -f "$instance_dir/lima.yaml" ]; then
-  echo "$name: partial instance data exists at $instance_dir" >&2
-  echo "Resolve or remove $instance_dir before retrying." >&2
-  exit 1
-fi
+case "$module_type" in
+  nixos)
+    status_format='{% raw %}{{.Status}}{% endraw %}'
+    if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+      echo "Refusing to use unexpected state paths." >&2
+      exit 1
+    fi
+    instance_dir="$LIMA_HOME/$name"
 
-status=""
-if [ -f "$instance_dir/lima.yaml" ]; then
-  if ! status="$(limactl list "$name" --format "$status_format")"; then
-    echo "$name: cannot read Lima instance status" >&2
-    echo "Inspect or remove $instance_dir, or run: mise run vm-destroy $name" >&2
+    if [ -e "$instance_dir" ] && [ ! -f "$instance_dir/lima.yaml" ]; then
+      echo "$name: partial instance data exists at $instance_dir" >&2
+      echo "Resolve or remove $instance_dir before retrying." >&2
+      exit 1
+    fi
+
+    status=""
+    if [ -f "$instance_dir/lima.yaml" ]; then
+      if ! status="$(limactl list "$name" --format "$status_format")"; then
+        echo "$name: cannot read Lima instance status" >&2
+        echo "Inspect or remove $instance_dir, or run: mise run vm-destroy $name" >&2
+        exit 1
+      fi
+      status="$(printf '%s' "$status" | tr '[:upper:]' '[:lower:]')"
+    fi
+
+    if [ -z "$status" ]; then
+      echo "$name: building NixOS image"
+      nix build --no-link ".#packages.x86_64-linux.${name}-image"
+      echo "$name: preparing Lima template"
+      template="$(nix build --no-link --print-out-paths ".#packages.x86_64-linux.${name}-template")"
+      echo "$name: creating Lima instance"
+      if ! limactl create --name "$name" --tty=false "$template"; then
+        rm -rf "$instance_dir"
+        echo "$name: instance creation failed; removed partial instance data" >&2
+        exit 1
+      fi
+      status="stopped"
+    fi
+
+    if [ "$status" != "running" ]; then
+      echo "$name: starting VM"
+      limactl start --tty=false "$name"
+    fi
+
+    echo "$name: synchronizing mise config"
+    limactl shell --workdir /home/dev "$name" -- mkdir -p /home/dev/.config/mise
+    limactl copy "modules/$name/mise.toml" "$name:/home/dev/.config/mise/config.toml"
+    limactl shell --workdir /home/dev "$name" -- mise install
+    echo "$name: ready"
+    ;;
+  windows)
+    # Extract Windows module config
+    memory_mib="$(grep -E '^memory_mib' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
+    cpus="$(grep -E '^cpus' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
+    ssh_port="$(grep -E '^ssh_port' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
+    spice_port="$(grep -E '^spice_port' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
+    iso_path="$(grep -E '^iso_path' "$module_toml" | cut -d'"' -f2)"
+    ip_address="$(grep -E '^ip_address' "$module_toml" | cut -d'"' -f2)"
+
+    # Verify ISO exists
+    if [ ! -f "$iso_path" ]; then
+      echo "$name: Windows ISO not found at $iso_path" >&2
+      echo "Download the Windows 11 ISO and place it there, then retry." >&2
+      exit 1
+    fi
+
+    # Check if VM already exists
+    if virsh dominfo "$name" >/dev/null 2>&1; then
+      state="$(virsh domstate "$name" 2>/dev/null || echo "unknown")"
+      if [ "$state" = "running" ]; then
+        echo "$name: already running"
+      else
+        echo "$name: starting VM"
+        sudo virsh start "$name"
+      fi
+    else
+      echo "$name: creating Windows VM"
+      vm_dir="$LIBVIRT_STATE_DIR/$name"
+      mkdir -p "$vm_dir"
+
+      # Generate TPM state directory for swtpm
+      mkdir -p "$vm_dir/tpm"
+
+      # Create disk image
+      disk_path="$vm_dir/disk.qcow2"
+      if [ ! -f "$disk_path" ]; then
+        qemu-img create -f qcow2 "$disk_path" 100G
+      fi
+
+      # Generate libvirt domain XML and install via virt-install
+      sudo virt-install \\
+        --name "$name" \\
+        --memory "$memory_mib" \\
+        --vcpus "$cpus" \\
+        --disk "path=$disk_path,format=qcow2,bus=virtio" \\
+        --disk "path=$iso_path,device=cdrom,permanent=yes" \\
+        --import \\
+        --os-variant win11 \\
+        --virt-type kvm \\
+        --network "bridge=br-$name,model=virtio" \\
+        --graphics spice,port="$spice_port",listen=127.0.0.1 \\
+        --video qxl \\
+        --uefi \\
+        --tpm model=tpm-tis,version=2.0 \\
+        --noautoconsole \\
+        --noreboot
+
+      echo "$name: VM created. Starting..."
+      sudo virsh start "$name"
+    fi
+
+    # Copy provisioning script to VM (do not execute)
+    echo "$name: copying provision.ps1 to guest"
+    sleep 10  # Wait for SSH to be available
+    scp -P "$ssh_port" -o StrictHostKeyChecking=no \\
+      "modules/$name/provision.ps1" "$USER@localhost:C:\\\\provision.ps1" || \\
+      echo "$name: could not copy provision.ps1 (SSH may not be ready yet). Run manually."
+
+    echo "$name: ready"
+    echo "  SSH:    ssh -p $ssh_port $USER@localhost"
+    echo "  Console: mise run vm-console $name"
+    ;;
+  *)
+    echo "Unknown module type: $module_type" >&2
     exit 1
-  fi
-  status="$(printf '%s' "$status" | tr '[:upper:]' '[:lower:]')"
-fi
-
-if [ -z "$status" ]; then
-  echo "$name: building NixOS image"
-  nix build --no-link ".#packages.x86_64-linux.${name}-image"
-  echo "$name: preparing Lima template"
-  template="$(nix build --no-link --print-out-paths ".#packages.x86_64-linux.${name}-template")"
-  echo "$name: creating Lima instance"
-  if ! limactl create --name "$name" --tty=false "$template"; then
-    rm -rf "$instance_dir"
-    echo "$name: instance creation failed; removed partial instance data" >&2
-    exit 1
-  fi
-  status="stopped"
-fi
-
-if [ "$status" != "running" ]; then
-  echo "$name: starting VM"
-  limactl start --tty=false "$name"
-fi
-
-echo "$name: synchronizing mise config"
-limactl shell --workdir /home/dev "$name" -- mkdir -p /home/dev/.config/mise
-limactl copy "modules/$name/mise.toml" "$name:/home/dev/.config/mise/config.toml"
-limactl shell --workdir /home/dev "$name" -- mise install
-echo "$name: ready"
+    ;;
+esac
 '''
 
 [tasks.vm-stop]
 description = "Gracefully stop a VM and keep its data"
-usage = 'arg "<module>" help="Module name, such as sandbox"'
+usage = 'arg "<module>" help="Module name, such as sandbox or win11-base"'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -179,27 +304,53 @@ if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/modul
   exit 1
 fi
 
-if [ ! -f "$LIMA_HOME/$name/lima.yaml" ]; then
-  echo "$name: not created; nothing to stop"
-  exit 0
-fi
+module_toml="modules/$name/module.toml"
+module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_type" ] && module_type="nixos"
 
-status_format='{% raw %}{{.Status}}{% endraw %}'
-if ! status="$(limactl list "$name" --format "$status_format" | tr '[:upper:]' '[:lower:]')"; then
-  echo "$name: cannot read Lima instance status" >&2
-  exit 1
-fi
+case "$module_type" in
+  nixos)
+    if [ ! -f "$LIMA_HOME/$name/lima.yaml" ]; then
+      echo "$name: not created; nothing to stop"
+      exit 0
+    fi
 
-if [ "$status" = "stopped" ]; then
-  echo "$name: already stopped"
-elif [ "$status" = "running" ]; then
-  limactl stop "$name"
-  echo "$name: stopped; disk retained"
-else
-  echo "$name: status is $status; attempting graceful stop" >&2
-  limactl stop "$name"
-  echo "$name: stopped; disk retained"
-fi
+    status_format='{% raw %}{{.Status}}{% endraw %}'
+    if ! status="$(limactl list "$name" --format "$status_format" | tr '[:upper:]' '[:lower:]')"; then
+      echo "$name: cannot read Lima instance status" >&2
+      exit 1
+    fi
+
+    if [ "$status" = "stopped" ]; then
+      echo "$name: already stopped"
+    elif [ "$status" = "running" ]; then
+      limactl stop "$name"
+      echo "$name: stopped; disk retained"
+    else
+      echo "$name: status is $status; attempting graceful stop" >&2
+      limactl stop "$name"
+      echo "$name: stopped; disk retained"
+    fi
+    ;;
+  windows)
+    if ! virsh dominfo "$name" >/dev/null 2>&1; then
+      echo "$name: not created; nothing to stop"
+      exit 0
+    fi
+
+    state="$(virsh domstate "$name" 2>/dev/null || echo "unknown")"
+    if [ "$state" = "shut off" ]; then
+      echo "$name: already stopped"
+    else
+      sudo virsh shutdown "$name"
+      echo "$name: stopped; disk retained"
+    fi
+    ;;
+  *)
+    echo "Unknown module type: $module_type" >&2
+    exit 1
+    ;;
+esac
 '''
 
 [tasks.vm-stop-all]
@@ -208,93 +359,132 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ ! -d "$LIMA_HOME" ]; then
-  echo "No VMs to stop."
-  exit 0
-fi
-
-instances="$(limactl list --quiet)"
-if [ -z "$instances" ]; then
-  echo "No VMs to stop."
-  exit 0
-fi
-
-status_format='{% raw %}{{.Status}}{% endraw %}'
 failed=0
 
-while IFS= read -r name; do
-  [ -n "$name" ] || continue
-  if ! status="$(limactl list "$name" --format "$status_format" 2>/dev/null | tr '[:upper:]' '[:lower:]')"; then
-    echo "$name: cannot read Lima instance status" >&2
-    failed=1
-    continue
+# Stop Lima (NixOS) VMs
+if [ -d "$LIMA_HOME" ]; then
+  instances="$(limactl list --quiet 2>/dev/null || true)"
+  if [ -n "$instances" ]; then
+    status_format='{% raw %}{{.Status}}{% endraw %}'
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      status="$(limactl list "$name" --format "$status_format" 2>/dev/null | tr '[:upper:]' '[:lower:]' || echo "unknown")"
+      if [ "$status" = "running" ]; then
+        if limactl stop "$name"; then
+          echo "$name: stopped; disk retained"
+        else
+          echo "$name: failed to stop" >&2
+          failed=1
+        fi
+      fi
+    done <<< "$instances"
   fi
-  if [ "$status" = "stopped" ]; then
-    echo "$name: already stopped"
-  elif [ "$status" = "running" ]; then
-    if limactl stop "$name"; then
-      echo "$name: stopped; disk retained"
-    else
-      echo "$name: failed to stop" >&2
-      failed=1
-    fi
-  else
-    echo "$name: status is $status; attempting graceful stop" >&2
-    if limactl stop "$name"; then
-      echo "$name: stopped; disk retained"
-    else
-      echo "$name: failed to stop" >&2
-      failed=1
-    fi
-  fi
-done <<< "$instances"
+fi
 
+# Stop libvirt (Windows) VMs
+for domain in $(sudo virsh list --name 2>/dev/null || true); do
+  state="$(sudo virsh domstate "$domain" 2>/dev/null || echo "unknown")"
+  if [ "$state" != "shut off" ]; then
+    if sudo virsh shutdown "$domain"; then
+      echo "$domain: stopped; disk retained"
+    else
+      echo "$domain: failed to stop" >&2
+      failed=1
+    fi
+  fi
+done
+
+if [ "$failed" -eq 0 ]; then
+  echo "All VMs stopped."
+fi
 exit "$failed"
 '''
 
 [tasks.vm-destroy]
 description = "Delete a VM and its persisted data after confirmation"
-usage = 'arg "<module>" help="Module name, such as sandbox"'
+usage = 'arg "<module>" help="Module name, such as sandbox or win11-base"'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 
 name="${usage_module:?}"
-if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/module.toml" ]]; then
+if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/module.toml" ]; then
   echo "Unknown module: $name" >&2
   exit 1
 fi
 
-if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
-  echo "Refusing to use unexpected state paths." >&2
-  exit 1
-fi
+module_toml="modules/$name/module.toml"
+module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_type" ] && module_type="nixos"
 
-instance_dir="$LIMA_HOME/$name"
-if [ ! -e "$instance_dir" ]; then
-  echo "$name: no VM data to delete"
-  exit 0
-fi
+case "$module_type" in
+  nixos)
+    if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_root}}/.state/lima" ]; then
+      echo "Refusing to use unexpected state paths." >&2
+      exit 1
+    fi
 
-printf 'Type DELETE %s to delete this VM and all its data: ' "$name"
-if ! read -r answer; then
-  echo
-  echo "No confirmation provided; no data was deleted." >&2
-  exit 1
-fi
-if [ "$answer" != "DELETE $name" ]; then
-  echo "Confirmation did not match; no data was deleted." >&2
-  exit 1
-fi
+    instance_dir="$LIMA_HOME/$name"
+    if [ ! -e "$instance_dir" ]; then
+      echo "$name: no VM data to delete"
+      exit 0
+    fi
 
-if [ -f "$instance_dir/lima.yaml" ]; then
-  limactl delete --force "$name"
-elif [ -d "$instance_dir" ]; then
-  rm -rf "$instance_dir"
-else
-  rm -f "$instance_dir"
-fi
-echo "$name: VM data deleted"
+    printf 'Type DELETE %s to delete this VM and all its data: ' "$name"
+    if ! read -r answer; then
+      echo
+      echo "No confirmation provided; no data was deleted." >&2
+      exit 1
+    fi
+    if [ "$answer" != "DELETE $name" ]; then
+      echo "Confirmation did not match; no data was deleted." >&2
+      exit 1
+    fi
+
+    if [ -f "$instance_dir/lima.yaml" ]; then
+      limactl delete --force "$name"
+    elif [ -d "$instance_dir" ]; then
+      rm -rf "$instance_dir"
+    else
+      rm -f "$instance_dir"
+    fi
+    echo "$name: VM data deleted"
+    ;;
+  windows)
+    vm_dir="$LIBVIRT_STATE_DIR/$name"
+    if [ ! -e "$vm_dir" ] && ! virsh dominfo "$name" >/dev/null 2>&1; then
+      echo "$name: no VM data to delete"
+      exit 0
+    fi
+
+    printf 'Type DELETE %s to delete this VM and all its data: ' "$name"
+    if ! read -r answer; then
+      echo
+      echo "No confirmation provided; no data was deleted." >&2
+      exit 1
+    fi
+    if [ "$answer" != "DELETE $name" ]; then
+      echo "Confirmation did not match; no data was deleted." >&2
+      exit 1
+    fi
+
+    # Destroy and undefine the domain
+    if virsh dominfo "$name" >/dev/null 2>&1; then
+      sudo virsh destroy "$name" 2>/dev/null || true
+      sudo virsh undefine "$name" --nvram 2>/dev/null || sudo virsh undefine "$name"
+    fi
+
+    # Remove state directory
+    if [ -d "$vm_dir" ]; then
+      rm -rf "$vm_dir"
+    fi
+    echo "$name: VM data deleted"
+    ;;
+  *)
+    echo "Unknown module type: $module_type" >&2
+    exit 1
+    ;;
+esac
 '''
 
 [tasks.vm-destroy-all]
@@ -308,11 +498,6 @@ if [ "$STATE_DIR" != "{{config_root}}/.state" ] || [ "$LIMA_HOME" != "{{config_r
   exit 1
 fi
 
-if [ ! -d "$LIMA_HOME" ]; then
-  echo "No VM data to delete."
-  exit 0
-fi
-
 printf 'Type DELETE ALL to delete all project VM data: '
 if ! read -r answer; then
   echo
@@ -324,27 +509,129 @@ if [ "$answer" != "DELETE ALL" ]; then
   exit 1
 fi
 
-instances="$(limactl list --quiet)"
 failed=0
-while IFS= read -r instance; do
-  [ -n "$instance" ] || continue
-  if [ -f "$LIMA_HOME/$instance/lima.yaml" ]; then
-    if ! limactl delete --force "$instance"; then
-      echo "$instance: failed to delete" >&2
-      failed=1
+
+# Delete Lima VMs
+if [ -d "$LIMA_HOME" ]; then
+  instances="$(limactl list --quiet 2>/dev/null || true)"
+  while IFS= read -r instance; do
+    [ -n "$instance" ] || continue
+    if [ -f "$LIMA_HOME/$instance/lima.yaml" ]; then
+      if ! limactl delete --force "$instance"; then
+        echo "$instance: failed to delete" >&2
+        failed=1
+      fi
+    else
+      rm -rf "$LIMA_HOME/$instance"
     fi
-  else
-    rm -rf "$LIMA_HOME/$instance"
+  done <<< "$instances"
+  rm -rf "${LIMA_HOME:?}"
+fi
+
+# Delete libvirt VMs
+for domain in $(sudo virsh list --all --name 2>/dev/null || true); do
+  if ! sudo virsh destroy "$domain" 2>/dev/null; then
+    echo "$domain: failed to destroy" >&2
+    failed=1
   fi
-done <<< "$instances"
+  if ! sudo virsh undefine "$domain" --nvram 2>/dev/null; then
+    sudo virsh undefine "$domain" 2>/dev/null || true
+  fi
+done
+
+# Remove libvirt state directory
+if [ -d "$LIBVIRT_STATE_DIR" ]; then
+  rm -rf "${LIBVIRT_STATE_DIR:?}"
+fi
 
 if [ "$failed" -ne 0 ]; then
   echo "Some VMs could not be deleted; remaining data was kept." >&2
   exit 1
 fi
 
-rm -rf "${LIMA_HOME:?}"
 echo "All project VM data deleted."
+'''
+
+[tasks.vm-console]
+description = "Open graphical console for a Windows VM"
+usage = 'arg "<module>" help="Windows module name, such as win11-base"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+name="${usage_module:?}"
+if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/module.toml" ]; then
+  echo "Unknown module: $name" >&2
+  exit 1
+fi
+
+module_toml="modules/$name/module.toml"
+module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_type" ] && module_type="nixos"
+
+if [ "$module_type" != "windows" ]; then
+  echo "$name: vm-console is only available for Windows modules" >&2
+  exit 1
+fi
+
+if ! virsh dominfo "$name" >/dev/null 2>&1; then
+  echo "$name: VM not found. Run: mise run vm-start $name" >&2
+  exit 1
+fi
+
+state="$(virsh domstate "$name" 2>/dev/null || echo "unknown")"
+if [ "$state" != "running" ]; then
+  echo "$name: VM is not running (state: $state)" >&2
+  exit 1
+fi
+
+echo "Opening console for $name via virt-viewer..."
+virt-viewer --connect qemu+ssh:///system/"$name"
+'''
+
+[tasks.vm-ssh]
+description = "SSH into a VM"
+usage = 'arg "<module>" help="Module name, such as sandbox or win11-base"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+name="${usage_module:?}"
+if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || [ ! -f "modules/$name/module.toml" ]; then
+  echo "Unknown module: $name" >&2
+  exit 1
+fi
+
+module_toml="modules/$name/module.toml"
+module_type="$(grep -E '^type' "$module_toml" | cut -d'"' -f2)"
+[ -z "$module_type" ] && module_type="nixos"
+
+case "$module_type" in
+  nixos)
+    if [ ! -f "$LIMA_HOME/$name/lima.yaml" ]; then
+      echo "$name: not created. Run: mise run vm-start $name" >&2
+      exit 1
+    fi
+    limactl shell "$name"
+    ;;
+  windows)
+    ssh_port="$(grep -E '^ssh_port' "$module_toml" | cut -d'=' -f2 | tr -d ' ')"
+    if ! virsh dominfo "$name" >/dev/null 2>&1; then
+      echo "$name: VM not found. Run: mise run vm-start $name" >&2
+      exit 1
+    fi
+    state="$(virsh domstate "$name" 2>/dev/null || echo "unknown")"
+    if [ "$state" != "running" ]; then
+      echo "$name: VM is not running (state: $state)" >&2
+      exit 1
+    fi
+    ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$USER@localhost"
+    ;;
+  *)
+    echo "Unknown module type: $module_type" >&2
+    exit 1
+    ;;
+esac
 '''
 
 [tasks.self-destruct]
@@ -371,12 +658,13 @@ fi
 
 cleanup_failed=0
 
+# Stop and delete Lima VMs
 if [ -d "$LIMA_HOME" ]; then
   if ! command -v limactl >/dev/null 2>&1; then
     echo "limactl is required to stop project VMs; keeping $STATE_DIR." >&2
     cleanup_failed=1
   else
-    if ! instances="$(limactl list --quiet)"; then
+    if ! instances="$(limactl list --quiet 2>/dev/null)"; then
       echo "Cannot list project VMs; keeping $STATE_DIR." >&2
       cleanup_failed=1
       instances=""
@@ -390,6 +678,17 @@ if [ -d "$LIMA_HOME" ]; then
     done <<< "$instances"
   fi
 fi
+
+# Stop and delete libvirt VMs
+for domain in $(sudo virsh list --all --name 2>/dev/null || true); do
+  if ! sudo virsh destroy "$domain" 2>/dev/null; then
+    echo "$domain: failed to destroy" >&2
+    cleanup_failed=1
+  fi
+  if ! sudo virsh undefine "$domain" --nvram 2>/dev/null; then
+    sudo virsh undefine "$domain" 2>/dev/null || true
+  fi
+done
 
 if [ "$cleanup_failed" -eq 0 ]; then
   if ! rm -rf "${STATE_DIR:?}"; then
@@ -415,5 +714,5 @@ if [ "$cleanup_failed" -ne 0 ]; then
 fi
 
 echo "Removed project VM data and project mise tools."
-echo "Host system packages (QEMU, OVMF, Nix, OpenSSH) and mise itself were left installed."
+echo "Host system packages (QEMU, OVMF, Nix, OpenSSH, libvirt) and mise itself were left installed."
 '''

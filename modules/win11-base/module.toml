@@ -1,0 +1,8 @@
+name = "win11-base"
+type = "windows"
+memory_mib = 4096
+cpus = 2
+ssh_port = 2292
+spice_port = 5901
+iso_path = "modules/win11-base/iso/Win11_24H2.iso"
+ip_address = "10.248.1.10"
