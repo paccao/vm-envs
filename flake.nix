@@ -48,10 +48,9 @@
           meta
       );
 
-      # Only NixOS modules get NixOS configurations.
-      # All nixos modules get images; only backend="lima" modules get Lima templates.
+      # Only NixOS modules get NixOS configurations and Lima templates.
+      # Windows modules are managed by libvirt/virt-install via mise tasks.
       nixosModuleNames = lib.filter (name: metadata.${name}.type or "nixos" == "nixos") moduleNames;
-      limaModuleNames = lib.filter (name: (metadata.${name}.backend or "lima") == "lima") nixosModuleNames;
 
       # Combine shared, Lima, and module-specific configuration per VM.
       nixosConfigurations = lib.mapAttrs (
@@ -118,18 +117,17 @@
           name:
           let
             cfg = nixosConfigurations.${name};
-            isLima = (metadata.${name}.backend or "lima") == "lima";
           in
           [
             {
               name = "${name}-image";
               value = mkImage cfg;
             }
+            {
+              name = "${name}-template";
+              value = mkTemplate name cfg;
+            }
           ]
-          ++ lib.optional isLima {
-            name = "${name}-template";
-            value = mkTemplate name cfg;
-          }
         ) nixosModuleNames
       );
     };
