@@ -11,7 +11,7 @@ This project lets you spin up persistent virtual machines declaratively and idem
 - **sandbox** (type: `nixos-lima`)
   A playground where I try out NixOS. Runs via Lima.
 
-- **nix-secure-base** (type: `nixos-libvirt`)
+- **nix-base** (type: `nixos-libvirt`)
   An isolated NixOS sandbox for running untrusted code. Built with Nix, runs on
   libvirt with strict zero-trust network isolation.
 
@@ -71,7 +71,7 @@ and Lima template, creates the Lima instance, starts it, copies the module's
 `mise.toml` to `~/.config/mise/config.toml` in the guest, and runs `mise
 install` in the guest. Later starts reuse the persistent disk.
 
-**Libvirt type** (`nix-secure-base`): On first start, `vm-start` builds its
+**Libvirt type** (`nix-base`): On first start, `vm-start` builds its
 NixOS image, imports it as a libvirt disk, creates a domain with UEFI, SPICE
 console, and virtio drivers, then starts the VM. The module's `mise.toml` is
 copied to the guest via SSH after boot.
@@ -95,7 +95,7 @@ This opens `virt-viewer` with SPICE tunneled over SSH.
 
 ## Network isolation (libvirt-backed modules)
 
-All libvirt-backed modules (`nix-secure-base`, `win11-base`) run on their own
+All libvirt-backed modules (`nix-base`, `win11-base`) run on their own
 libvirt bridge (`br-<name>`) with a dedicated subnet. nftables rules provide
 zero-trust isolation:
 

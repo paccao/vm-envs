@@ -1,4 +1,4 @@
-name = "nix-secure-base"
+name = "nix-base"
 type = "nixos"
 backend = "libvirt"
 memory_mib = 4096
