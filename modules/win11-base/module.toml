@@ -4,5 +4,5 @@ memory_mib = 4096
 cpus = 2
 ssh_port = 2292
 spice_port = 5901
-iso_path = "modules/win11-base/iso/Win11_24H2.iso"
+iso_path = "modules/win11-base/iso/Windows11_Client_x64_en-gb_26300_9457.iso"
 ip_address = "10.248.1.10"
