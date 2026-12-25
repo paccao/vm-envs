@@ -252,21 +252,20 @@ case "$module_type" in
       fi
 
       # Generate libvirt domain XML and install via virt-install
-      sudo virt-install \\
-        --name "$name" \\
-        --memory "$memory_mib" \\
-        --vcpus "$cpus" \\
-        --disk "path=$disk_path,format=qcow2,bus=virtio" \\
-        --disk "path=$iso_path,device=cdrom,permanent=yes" \\
-        --import \\
-        --os-variant win11 \\
-        --virt-type kvm \\
-        --network "bridge=br-$name,model=virtio" \\
-        --graphics spice,port="$spice_port",listen=127.0.0.1 \\
-        --video qxl \\
-        --uefi \\
-        --tpm model=tpm-tis,version=2.0 \\
-        --noautoconsole \\
+      sudo virt-install \
+        --name "$name" \
+        --memory "$memory_mib" \
+        --vcpus "$cpus" \
+        --disk "path=$disk_path,format=qcow2,bus=virtio" \
+        --disk "path=$iso_path,device=cdrom,permanent=yes" \
+        --import \
+        --os-variant win11 \
+        --virt-type kvm \
+        --network "bridge=br-$name,model=virtio" \
+        --graphics spice,port="$spice_port",listen=127.0.0.1 \
+        --video qxl \
+        --tpm model=tpm-tis,version=2.0 \
+        --noautoconsole \
         --noreboot
 
       echo "$name: VM created. Starting..."
